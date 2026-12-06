@@ -30,8 +30,11 @@ namespace S2A.Services.Tests
         private sealed class VirtualClock : AudioProcessor.IS2AClock
         {
             private long _now = 1_000_000_000L;
+            private long _sleepCalls;
             public long NowNs() => Interlocked.Read(ref _now);
-            public void SleepUntilNs(long untilNs) { long cur; while ((cur = Interlocked.Read(ref _now)) < untilNs && Interlocked.CompareExchange(ref _now, untilNs, cur) != cur) { } }
+            public long SleepCalls => Interlocked.Read(ref _sleepCalls);
+            public void ResetSleepCalls() => Interlocked.Exchange(ref _sleepCalls, 0);
+            public void SleepUntilNs(long untilNs) { Interlocked.Increment(ref _sleepCalls); long cur; while ((cur = Interlocked.Read(ref _now)) < untilNs && Interlocked.CompareExchange(ref _now, untilNs, cur) != cur) { } }
             public void Advance(long ns) => Interlocked.Add(ref _now, ns);
         }
 
@@ -43,12 +46,17 @@ namespace S2A.Services.Tests
             private readonly double _speed;   // 设备时钟比墙钟快多少倍（④ 1.01 = 快 1%，#1957 设备钟快于墙钟）
             private readonly long _t0 = Clock.NowNs();
             private long _given;
+            private long _hold = -1;   // >= 0 时固定上报该在途帧数，复现离散交还后端在两拍间隙停在目标深度的场景
 
             public FakeSession(bool dropAll, double speed = 1.0) : base(null, SampleFormat.PcmInt16, Rate, 2)
             {
                 _dropAll = dropAll;
                 _speed = speed;
             }
+
+            public void HoldAt(long frames) => _hold = frames;
+
+            private long PlayedFrames() => (long)((Clock.NowNs() - _t0) * _speed * Rate / 1_000_000_000L);
 
             public long S2ABufferedFrames
             {
@@ -59,7 +67,12 @@ namespace S2A.Services.Tests
                         return 0;
                     }
 
-                    long played = (long)((Clock.NowNs() - _t0) * _speed * Rate / 1_000_000_000L);
+                    if (_hold >= 0)
+                    {
+                        return _hold;
+                    }
+
+                    long played = PlayedFrames();
 
                     lock (this)
                     {
@@ -71,7 +84,7 @@ namespace S2A.Services.Tests
 
             public override void QueueBuffer(AudioBuffer buffer)
             {
-                long played = (long)((Clock.NowNs() - _t0) * _speed * Rate / 1_000_000_000L);
+                long played = PlayedFrames();
 
                 lock (this)
                 {
@@ -81,7 +94,7 @@ namespace S2A.Services.Tests
 
             public void InjectBacklog(long frames)
             {
-                long played = (long)((Clock.NowNs() - _t0) * _speed * Rate / 1_000_000_000L);
+                long played = PlayedFrames();
 
                 lock (this)
                 {
@@ -92,7 +105,7 @@ namespace S2A.Services.Tests
             // 假设备不分「已交设备」与「排着没交」：在途全部当没交，丢到只剩 keep 帧
             public long S2ADropQueuedBeyond(long keepFrames)
             {
-                long played = (long)((Clock.NowNs() - _t0) * _speed * Rate / 1_000_000_000L);
+                long played = PlayedFrames();
 
                 lock (this)
                 {
@@ -283,6 +296,26 @@ namespace S2A.Services.Tests
             Row("⑥ 设备停排时每拍交完的在途最大值（有界）", "≤ 2160", $"{d6[^1]}", d6[^1] <= 2160);
             p6.Stop();
             chain6.Dispose();
+
+            // ⑦ 直接构造离散后端（如 Apple AudioQueue）在两拍间隙触发的紧循环条件：先让在途维持 1200（< 1440 且不触发半深度追赶）
+            //   连续 9 拍使 _s2aVirt 推进到 timeNow + 5 ms，再把在途定在 1440 跑第 10 拍。
+            //   旧代码每次仅睡 1 样本 (1440 - 1440 + 1) / 48000 = 20.8 µs，这一拍要唤醒 ~240 次；加半拍（increment / 2）下限后仅睡 2 次，且不越过原 _s2aVirt。
+            var drv7 = new FakeDriver(false, 1.0);
+            var p7 = new AudioProcessor();
+            IHardwareDeviceDriver chain7 = Chain(drv7);
+            p7.Start(chain7);
+            drv7.Session0.HoldAt(1200);
+            RenderN(p7, 9, drv7.Session0);
+            drv7.Session0.HoldAt(1440);
+            Clock.ResetSleepCalls();
+            long t7 = Clock.NowNs();
+            Render(p7);
+            double ms7 = (Clock.NowNs() - t7) / 1e6;
+            long sleeps7 = Clock.SleepCalls;
+            Row("⑦ 在途停在 1440 且未到虚拟钟时单拍唤醒次数（无 20.8 us 紧循环）", "≤ 2", sleeps7.ToString(), sleeps7 <= 2);
+            Row("⑦ 同拍等待用时（不越过原虚拟钟点）", "4.5–5.5 ms", $"{ms7:F2} ms", ms7 >= 4.5 && ms7 <= 5.5);
+            p7.Stop();
+            chain7.Dispose();
 
             AudioProcessor.S2ATestClock = null;
             return bad == 0 ? 0 : 1;
